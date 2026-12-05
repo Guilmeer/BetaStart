@@ -5,8 +5,11 @@
 //! `graph.get`) avisam o custo na descrição e apontam para a alternativa
 //! escopada (`project.brief`, `graph.query`, `memory.context`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -94,7 +97,7 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "memory.read",
-            "Read a Markdown memory file from the workspace or a linked project. `mode:\"outline\"` returns headings + line numbers (cheap; do this before a full read), `mode:\"range\"` reads lines start..end, `mode:\"full\"` returns the raw file (capped at maxBytes).",
+            "Read a Markdown memory file from the workspace or a linked project. `mode:\"outline\"` returns headings + line numbers (cheap; do this before a full read), `mode:\"range\"` reads lines start..end, `mode:\"full\"` returns the raw file (capped at maxBytes). outline/range also return `bytes` and `hash`; pass that hash as `baseHash` to memory.write/memory.edit to detect concurrent changes.",
             json!({
                 "type": "object",
                 "properties": {
@@ -110,15 +113,34 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "memory.write",
-            "Write raw Markdown to a memory file in the workspace or a linked project (creates parent folders). Also accepts .betastartignore/.gitignore and files inside .betastart/. Relative paths are resolved against `project`.",
+            "Write raw Markdown to a memory file in the workspace or a linked project (creates parent folders). Replaces the WHOLE file: for a small change prefer memory.edit. Writes are atomic (temp file + rename) and keep the previous version in `.betastart/backups/`; empty content cannot replace a non-empty file unless `allowEmpty:true` is passed. Pass `baseHash` (from memory.read) to fail instead of overwriting someone else's change. Also accepts .betastartignore/.gitignore and files inside .betastart/. Relative paths are resolved against `project`.",
             json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
                     "project": { "type": "string", "description": "Required when `path` is relative" },
-                    "content": { "type": "string" }
+                    "content": { "type": "string" },
+                    "allowEmpty": { "type": "boolean", "description": "Allow replacing a non-empty file with empty content. Default false: protects against zeroing a file after a failed read." },
+                    "baseHash": { "type": "string", "description": "Hash from memory.read/outline/range. If the file changed since then, the write fails with a conflict." }
                 },
                 "required": ["path", "content"]
+            }),
+        ),
+        tool(
+            "memory.edit",
+            "Replace an exact text fragment in a memory note without resending the whole file. `oldString` must appear exactly once unless `replaceAll:true`. Fails when the fragment is missing or ambiguous. Same guarantees as memory.write: atomic, backup of the previous version, `baseHash` conflict check, and a `hash` for the next edit.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "project": { "type": "string", "description": "Required when `path` is relative" },
+                    "oldString": { "type": "string", "description": "Exact text to replace, including indentation" },
+                    "newString": { "type": "string", "description": "Replacement text (may be empty to delete the fragment)" },
+                    "replaceAll": { "type": "boolean", "description": "Replace every occurrence instead of failing when ambiguous. Default false" },
+                    "baseHash": { "type": "string", "description": "Hash from memory.read/write/edit. If the file changed since then, the edit fails with a conflict." },
+                    "allowEmpty": { "type": "boolean", "description": "Allow the edit to leave the file empty. Default false" }
+                },
+                "required": ["path", "oldString", "newString"]
             }),
         ),
         tool(
@@ -467,6 +489,10 @@ pub fn call(
             require_scope(client, "memory")?;
             memory_write(ctx, &args)
         }
+        "memory.edit" => {
+            require_scope(client, "memory")?;
+            memory_edit(ctx, &args)
+        }
         "memory.search" => {
             require_scope(client, "memory")?;
             memory_search(ctx, &args)
@@ -654,12 +680,181 @@ fn relative_for(ctx: &McpContext, project: &str, path: &str) -> String {
     }
 }
 
+/// Erros transitórios do Windows: arquivo aberto por sync/antivírus/indexador.
+fn is_transient_io(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// Serializa escritas no mesmo caminho entre requests MCP concorrentes
+/// (o servidor HTTP cria um contexto por request) e o watcher.
+fn path_lock(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = match (
+        path.parent()
+            .and_then(|parent| dunce::canonicalize(parent).ok()),
+        path.file_name(),
+    ) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => path.to_path_buf(),
+    };
+    let locks = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut locks = locks.lock().unwrap_or_else(|error| error.into_inner());
+    locks
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+/// Lê com retry curto: no Windows um arquivo em sincronização pode ficar
+/// bloqueado por alguns milissegundos (`ERROR_SHARING_VIOLATION`).
+fn read_text_with_retry(path: &Path) -> Result<String, String> {
+    let mut last: Option<std::io::Error> = None;
+    for attempt in 0..4u64 {
+        match std::fs::read_to_string(path) {
+            Ok(text) => return Ok(text),
+            Err(error) => {
+                let retry = is_transient_io(&error) && attempt < 3;
+                last = Some(error);
+                if !retry {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40 * (attempt + 1)));
+            }
+        }
+    }
+
+    let error = last.unwrap_or_else(|| std::io::Error::other("read failed"));
+    Err(read_error_message(path, &error))
+}
+
+fn read_error_message(path: &Path, error: &std::io::Error) -> String {
+    let file = path.display();
+    if is_transient_io(error) {
+        format!(
+            "{file} is locked by another process (sync, antivirus or indexer); retried 4 times. Try again in a moment. {error}"
+        )
+    } else if error.kind() == std::io::ErrorKind::InvalidData {
+        format!(
+            "{file} is not valid UTF-8 and may have been truncated by a failed write; restore a version from .betastart/backups. {error}"
+        )
+    } else {
+        format!("cannot read {file}: {error}")
+    }
+}
+
+/// Grava em `<arquivo>.<pid>.<nanos>.tmp` no mesmo diretório, `sync_all` e
+/// rename por cima: o arquivo final nunca existe truncado.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "note".into());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!(".{name}.{}.{nanos}.tmp", std::process::id()));
+
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        rename_with_retry(&tmp, path)
+    })();
+
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {error}", path.display()));
+    }
+    Ok(())
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last: Option<std::io::Error> = None;
+    for attempt in 0..5u64 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if is_transient_io(&error) && attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(30 * (attempt + 1)));
+                    last = Some(error);
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
+/// Raiz do projeto que contém o arquivo (workspace ou projeto vinculado).
+fn project_base(ctx: &McpContext, target: &Path) -> PathBuf {
+    let mut base = ctx.workspace.clone();
+    for linked in &ctx.linked {
+        if target.starts_with(&linked.root)
+            && linked.root.as_os_str().len() > base.as_os_str().len()
+        {
+            base = linked.root.clone();
+        }
+    }
+    base
+}
+
+/// Guarda a versão anterior em `.betastart/backups/<caminho>/<stamp>.bak`.
+/// A extensão `.bak` mantém o backup fora do índice de memória.
+fn backup_existing(
+    ctx: &McpContext,
+    args: &Value,
+    target: &Path,
+    previous: &[u8],
+) -> Option<PathBuf> {
+    if previous.is_empty() {
+        return None;
+    }
+    let base = scoped_project(args)
+        .and_then(|slug| memory::project_dir(&ctx.workspace, &ctx.linked, &slug))
+        .filter(|dir| target.starts_with(dir))
+        .unwrap_or_else(|| project_base(ctx, target));
+    let relative = target.strip_prefix(&base).ok()?.to_path_buf();
+    let dir = base.join(".betastart").join("backups").join(&relative);
+    std::fs::create_dir_all(&dir).ok()?;
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
+    let dest = dir.join(format!("{stamp}.bak"));
+    write_atomic(&dest, previous).ok()?;
+    prune_backups(&dir, 5);
+    Some(dest)
+}
+
+fn prune_backups(dir: &Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .map(|extension| extension.eq_ignore_ascii_case("bak"))
+                .unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+    while files.len() > keep {
+        let oldest = files.remove(0);
+        let _ = std::fs::remove_file(oldest);
+    }
+}
+
 fn memory_read(ctx: &McpContext, args: &Value) -> Result<String, String> {
     let path_buf = resolve_memory_path(ctx, args)?;
     ensure_text_path(&path_buf)?;
     memory::ensure_allowed(&ctx.workspace, &ctx.linked, &path_buf).map_err(|e| e.to_string())?;
 
-    let raw = std::fs::read_to_string(&path_buf).map_err(|e| e.to_string())?;
+    let raw = read_text_with_retry(&path_buf)?;
     let mode = arg_str(args, "mode")
         .unwrap_or_else(|| "full".into())
         .to_lowercase();
@@ -694,6 +889,8 @@ fn memory_read(ctx: &McpContext, args: &Value) -> Result<String, String> {
                 "mode": "outline",
                 "lines": lines.len(),
                 "chars": raw.chars().count(),
+                "bytes": raw.len(),
+                "hash": content_hash(raw.as_bytes()),
                 "headings": headings,
                 "preview": if headings.is_empty() { preview } else { String::new() },
                 "hint": "use mode:\"range\" with a heading line to read one section",
@@ -717,6 +914,8 @@ fn memory_read(ctx: &McpContext, args: &Value) -> Result<String, String> {
                 "start": start,
                 "end": end,
                 "totalLines": total,
+                "bytes": raw.len(),
+                "hash": content_hash(raw.as_bytes()),
                 "text": text,
                 "hasMore": end < total,
             }))?)
@@ -747,12 +946,164 @@ fn memory_write(ctx: &McpContext, args: &Value) -> Result<String, String> {
     let path_buf = resolve_memory_path(ctx, args)?;
     ensure_text_path(&path_buf)?;
     memory::ensure_allowed(&ctx.workspace, &ctx.linked, &path_buf).map_err(|e| e.to_string())?;
-    if let Some(parent) = path_buf.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+
+    // Serializa escritas concorrentes no mesmo arquivo antes de ler/gravar.
+    let lock = path_lock(&path_buf);
+    let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+
+    let previous = match std::fs::read(&path_buf) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(read_error_message(&path_buf, &error)),
+    };
+    check_base_hash(args, &path_buf, previous.as_deref())?;
+    let payload = save_note(ctx, args, &path_buf, &content, previous.as_deref())?;
+    text_result(&payload)
+}
+
+/// Substitui um trecho exato sem reenviar o arquivo inteiro.
+fn memory_edit(ctx: &McpContext, args: &Value) -> Result<String, String> {
+    let old = arg_str(args, "oldString").ok_or_else(|| "oldString is required".to_string())?;
+    let new = arg_str(args, "newString").ok_or_else(|| "newString is required".to_string())?;
+    if old.is_empty() {
+        return Err(
+            "oldString cannot be empty; use memory.write to replace the whole file".into(),
+        );
     }
-    std::fs::write(&path_buf, content).map_err(|e| e.to_string())?;
-    ctx.reindex().map_err(|e| e.to_string())?;
-    text_result(&json!({ "ok": true, "path": path_buf.to_string_lossy() }))
+    if old == new {
+        return Err("oldString and newString are identical: nothing to edit".into());
+    }
+
+    let path_buf = resolve_memory_path(ctx, args)?;
+    ensure_text_path(&path_buf)?;
+    memory::ensure_allowed(&ctx.workspace, &ctx.linked, &path_buf).map_err(|e| e.to_string())?;
+
+    let lock = path_lock(&path_buf);
+    let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+
+    let previous = std::fs::read(&path_buf)
+        .map_err(|error| read_error_message(&path_buf, &error))?;
+    check_base_hash(args, &path_buf, Some(&previous))?;
+    let raw = String::from_utf8(previous.clone()).map_err(|_| {
+        read_error_message(
+            &path_buf,
+            &std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "file is not valid UTF-8",
+            ),
+        )
+    })?;
+
+    let (needle, replacement) = align_line_endings(&raw, &old, &new);
+    let count = raw.matches(&needle).count();
+    if count == 0 {
+        return Err(format!(
+            "oldString not found in {}. Re-read it (memory.read mode:\"range\") and pass the exact text, including indentation.",
+            path_buf.display()
+        ));
+    }
+    let replace_all = arg_bool(args, "replaceAll", false);
+    if count > 1 && !replace_all {
+        return Err(format!(
+            "oldString matches {count} places in {}. Add surrounding context to make it unique or pass replaceAll:true.",
+            path_buf.display()
+        ));
+    }
+
+    let updated = if replace_all {
+        raw.replace(&needle, &replacement)
+    } else {
+        raw.replacen(&needle, &replacement, 1)
+    };
+    let mut payload = save_note(ctx, args, &path_buf, &updated, Some(&previous))?;
+    payload["replacements"] = json!(if replace_all { count } else { 1 });
+    text_result(&payload)
+}
+
+/// Confere `baseHash` (hash devolvido por memory.read/write/edit).
+fn check_base_hash(args: &Value, path: &Path, previous: Option<&[u8]>) -> Result<(), String> {
+    let Some(expected) = arg_str(args, "baseHash") else {
+        return Ok(());
+    };
+    let Some(bytes) = previous else {
+        return Err(format!(
+            "{} does not exist anymore, but baseHash was provided. Re-read before writing.",
+            path.display()
+        ));
+    };
+    let actual = content_hash(bytes);
+    if actual != expected {
+        return Err(format!(
+            "conflict: {} changed since the last read (expected {expected}, now {actual}, {} bytes). Re-read the file and retry.",
+            path.display(),
+            bytes.len()
+        ));
+    }
+    Ok(())
+}
+
+/// FNV-1a 64 bits: identificador estável de versão do conteúdo (não é assinatura).
+fn content_hash(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("fnv1a64:{hash:016x}")
+}
+
+/// Iguala a quebra de linha do trecho à do arquivo (CRLF × LF).
+fn align_line_endings(raw: &str, old: &str, new: &str) -> (String, String) {
+    if raw.contains("\r\n") {
+        (
+            old.replace("\r\n", "\n").replace('\n', "\r\n"),
+            new.replace("\r\n", "\n").replace('\n', "\r\n"),
+        )
+    } else {
+        (old.replace("\r\n", "\n"), new.replace("\r\n", "\n"))
+    }
+}
+
+/// Grava já com lock adquirido: guarda de vazio, backup, escrita atômica e
+/// reindex não fatal. Devolve o payload comum a memory.write e memory.edit.
+fn save_note(
+    ctx: &McpContext,
+    args: &Value,
+    path: &Path,
+    content: &str,
+    previous: Option<&[u8]>,
+) -> Result<Value, String> {
+    if content.is_empty() && !arg_bool(args, "allowEmpty", false) {
+        if let Some(bytes) = previous.filter(|bytes| !bytes.is_empty()) {
+            return Err(format!(
+                "refusing to replace {} ({} bytes) with empty content: a failed read must not zero the file. Pass allowEmpty:true only if an empty file is intended.",
+                path.display(),
+                bytes.len()
+            ));
+        }
+    }
+
+    let backup = previous.and_then(|bytes| backup_existing(ctx, args, path, bytes));
+    write_atomic(path, content.as_bytes())?;
+
+    let mut payload = json!({
+        "ok": true,
+        "path": path.to_string_lossy(),
+        "bytes": content.len(),
+        "hash": content_hash(content.as_bytes()),
+        "reindexed": true,
+    });
+    if let Some(backup) = backup {
+        payload["backup"] = json!(backup.to_string_lossy());
+    }
+    // O arquivo já está salvo: falha de índice vira aviso, nunca erro de escrita.
+    if let Err(error) = ctx.reindex() {
+        payload["reindexed"] = json!(false);
+        payload["warning"] = json!(format!(
+            "file saved but the memory index was not refreshed: {error}"
+        ));
+    }
+    Ok(payload)
 }
 
 /// Aceita Markdown, arquivos de ignore e qualquer arquivo dentro de `.betastart/`.

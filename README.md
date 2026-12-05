@@ -180,7 +180,7 @@ Supported clients include Claude Desktop, Cursor and any MCP-compatible tool.
 <summary><strong>Tool reference</strong></summary>
 
 **Memory & projects**  
-`memory.list`, `memory.read`, `memory.write`, `memory.search`, `memory.context`, `project.list`, `project.create`, `project.link`, `project.unlink`, `project.brief`
+`memory.list`, `memory.read`, `memory.write`, `memory.edit`, `memory.search`, `memory.context`, `project.list`, `project.create`, `project.link`, `project.unlink`, `project.brief`
 
 **Graph**  
 `graph.query`, `graph.neighbors`, `graph.path`, `graph.explain`, plus `graph.get` for the full graph (expensive by design)

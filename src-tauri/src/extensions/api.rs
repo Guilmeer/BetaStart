@@ -161,8 +161,9 @@ fn synthetic_scopes(auth: &ExtensionAuth) -> Vec<String> {
 
 fn tool_allowed(auth: &ExtensionAuth, name: &str) -> bool {
     match name {
-        "memory.list" | "memory.read" | "memory.write" | "memory.search" | "project.list"
-        | "project.create" | "project.link" | "project.unlink" | "project.brief" | "graph.get" => {
+        "memory.list" | "memory.read" | "memory.write" | "memory.edit" | "memory.search"
+        | "project.list" | "project.create" | "project.link" | "project.unlink"
+        | "project.brief" | "graph.get" => {
             has_permission(auth, "memory")
         }
         "tasks.list" | "tasks.create" | "tasks.create_many" | "tasks.update" | "tasks.delete" => {

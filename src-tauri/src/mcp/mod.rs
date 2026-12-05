@@ -198,6 +198,9 @@ READ PROTOCOL (keeps token cost low):
 WRITE PROTOCOL:
 - Create tasks in batch with `tasks.create_many`.
 - Prefer `tasks.update` for task fields instead of rewriting whole files.
+- Prefer `memory.edit` (oldString/newString) for small changes: `memory.write` replaces the whole file and costs its full size.
+- Never write back a `memory.read` result that ended with a truncation notice (file bigger than maxBytes).
+- Pass `baseHash` (from memory.read) when the file may have changed since you read it.
 - Paths returned by `project.brief`/`memory.list` are relative to the project; pass `project` together with them.
 ";
 
@@ -1102,6 +1105,250 @@ mod tests {
         )
         .expect("response");
         assert_eq!(call["result"]["isError"], true);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn call_tool(ctx: &mut McpContext, client: &McpClient, name: &str, arguments: Value) -> Value {
+        handle(
+            ctx,
+            client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }),
+        )
+        .expect("tool response")
+    }
+
+    fn result_text(response: &Value) -> String {
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[test]
+    fn memory_write_refuses_to_zero_a_non_empty_file() {
+        let (root, mut ctx) = test_context();
+        let client = test_client(vec!["memory"]);
+        let path = ctx.workspace.join("nota.md");
+        std::fs::write(&path, "# Nota\n\nconteudo\n").expect("seed");
+
+        let refused = call_tool(
+            &mut ctx,
+            &client,
+            "memory.write",
+            json!({ "path": path.to_string_lossy(), "content": "" }),
+        );
+        assert_eq!(refused["result"]["isError"], true);
+        assert!(result_text(&refused).contains("refusing"));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("kept"),
+            "# Nota\n\nconteudo\n"
+        );
+
+        let allowed = call_tool(
+            &mut ctx,
+            &client,
+            "memory.write",
+            json!({ "path": path.to_string_lossy(), "content": "", "allowEmpty": true }),
+        );
+        assert_eq!(allowed["result"]["isError"], false);
+        assert_eq!(std::fs::metadata(&path).expect("file").len(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn memory_write_is_atomic_and_keeps_previous_version() {
+        let (root, mut ctx) = test_context();
+        let client = test_client(vec!["memory"]);
+        let path = ctx.workspace.join("nota.md");
+
+        let first = call_tool(
+            &mut ctx,
+            &client,
+            "memory.write",
+            json!({ "path": path.to_string_lossy(), "content": "# v1\n" }),
+        );
+        assert_eq!(first["result"]["isError"], false);
+
+        let second = call_tool(
+            &mut ctx,
+            &client,
+            "memory.write",
+            json!({ "path": path.to_string_lossy(), "content": "# v2\n" }),
+        );
+        assert_eq!(second["result"]["isError"], false);
+        assert_eq!(std::fs::read_to_string(&path).expect("final"), "# v2\n");
+
+        let payload: Value = serde_json::from_str(&result_text(&second)).expect("payload json");
+        assert_eq!(payload["bytes"], 5);
+        assert_eq!(payload["reindexed"], true);
+        let backup = payload["backup"].as_str().expect("backup path");
+        assert!(backup.replace('\\', "/").contains("/.betastart/backups/"));
+        assert_eq!(std::fs::read_to_string(backup).expect("backup"), "# v1\n");
+
+        // Nenhum arquivo temporário pode sobrar ao lado da nota.
+        let leftovers: Vec<_> = std::fs::read_dir(&ctx.workspace)
+            .expect("workspace")
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn memory_edit_replaces_fragment_without_resending_the_file() {
+        let (root, mut ctx) = test_context();
+        let client = test_client(vec!["memory"]);
+        let path = ctx.workspace.join("nota.md");
+
+        let seeded = call_tool(
+            &mut ctx,
+            &client,
+            "memory.write",
+            json!({
+                "path": path.to_string_lossy(),
+                "content": "# Nota\n\nlinha A\nlinha B\n"
+            }),
+        );
+        assert_eq!(seeded["result"]["isError"], false);
+        let seeded: Value = serde_json::from_str(&result_text(&seeded)).expect("seed json");
+
+        let edited = call_tool(
+            &mut ctx,
+            &client,
+            "memory.edit",
+            json!({
+                "path": path.to_string_lossy(),
+                "oldString": "linha A",
+                "newString": "linha A2",
+                "baseHash": seeded["hash"]
+            }),
+        );
+        assert_eq!(edited["result"]["isError"], false);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("file"),
+            "# Nota\n\nlinha A2\nlinha B\n"
+        );
+
+        let payload: Value = serde_json::from_str(&result_text(&edited)).expect("payload json");
+        assert_eq!(payload["replacements"], 1);
+        assert_ne!(payload["hash"], seeded["hash"]);
+        let backup = payload["backup"].as_str().expect("backup");
+        assert_eq!(
+            std::fs::read_to_string(backup).expect("backup"),
+            "# Nota\n\nlinha A\nlinha B\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn memory_edit_rejects_missing_and_ambiguous_fragments() {
+        let (root, mut ctx) = test_context();
+        let client = test_client(vec!["memory"]);
+        let path = ctx.workspace.join("nota.md");
+        std::fs::write(&path, "x\nx\n").expect("seed");
+
+        let ambiguous = call_tool(
+            &mut ctx,
+            &client,
+            "memory.edit",
+            json!({ "path": path.to_string_lossy(), "oldString": "x", "newString": "y" }),
+        );
+        assert_eq!(ambiguous["result"]["isError"], true);
+        assert!(result_text(&ambiguous).contains("matches 2 places"));
+
+        let missing = call_tool(
+            &mut ctx,
+            &client,
+            "memory.edit",
+            json!({ "path": path.to_string_lossy(), "oldString": "nope", "newString": "y" }),
+        );
+        assert_eq!(missing["result"]["isError"], true);
+        assert!(result_text(&missing).contains("not found"));
+        assert_eq!(std::fs::read_to_string(&path).expect("kept"), "x\nx\n");
+
+        let all = call_tool(
+            &mut ctx,
+            &client,
+            "memory.edit",
+            json!({
+                "path": path.to_string_lossy(),
+                "oldString": "x",
+                "newString": "y",
+                "replaceAll": true
+            }),
+        );
+        assert_eq!(all["result"]["isError"], false);
+        let payload: Value = serde_json::from_str(&result_text(&all)).expect("payload json");
+        assert_eq!(payload["replacements"], 2);
+        assert_eq!(std::fs::read_to_string(&path).expect("file"), "y\ny\n");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn memory_write_rejects_stale_base_hash() {
+        let (root, mut ctx) = test_context();
+        let client = test_client(vec!["memory"]);
+        let path = ctx.workspace.join("nota.md");
+
+        let first = call_tool(
+            &mut ctx,
+            &client,
+            "memory.write",
+            json!({ "path": path.to_string_lossy(), "content": "# v1\n" }),
+        );
+        let first: Value = serde_json::from_str(&result_text(&first)).expect("first json");
+
+        // Outro processo editou o arquivo depois da leitura.
+        std::fs::write(&path, "# v1 por fora\n").expect("external edit");
+
+        let stale = call_tool(
+            &mut ctx,
+            &client,
+            "memory.write",
+            json!({
+                "path": path.to_string_lossy(),
+                "content": "# v2\n",
+                "baseHash": first["hash"]
+            }),
+        );
+        assert_eq!(stale["result"]["isError"], true);
+        assert!(result_text(&stale).contains("conflict"));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("kept"),
+            "# v1 por fora\n"
+        );
+
+        // Reler devolve o hash atual e a escrita passa.
+        let outline = call_tool(
+            &mut ctx,
+            &client,
+            "memory.read",
+            json!({ "path": path.to_string_lossy(), "mode": "outline" }),
+        );
+        let outline: Value = serde_json::from_str(&result_text(&outline)).expect("outline json");
+        let fresh = call_tool(
+            &mut ctx,
+            &client,
+            "memory.write",
+            json!({
+                "path": path.to_string_lossy(),
+                "content": "# v2\n",
+                "baseHash": outline["hash"]
+            }),
+        );
+        assert_eq!(fresh["result"]["isError"], false);
+        assert_eq!(std::fs::read_to_string(&path).expect("file"), "# v2\n");
 
         let _ = std::fs::remove_dir_all(&root);
     }

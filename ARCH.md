@@ -619,8 +619,9 @@ Cada tool define `name`, `description` e `inputSchema` (JSON Schema). Assinatura
 
 | Tool | Escopo | Parâmetros | Retorno |
 |---|---|---|---|
-| `memory.read` | memory | `{ path, project?, mode?, start?, end?, maxBytes? }` | `full` (texto bruto, teto de bytes), `outline` (títulos + linhas) ou `range` (linhas) |
-| `memory.write` | memory | `{ path, project?, content }` | ok (mesmos tipos do read) |
+| `memory.read` | memory | `{ path, project?, mode?, start?, end?, maxBytes? }` | `full` (texto bruto, teto de bytes), `outline` (títulos + linhas) ou `range` (linhas); `outline`/`range` trazem `bytes` e `hash` para o `baseHash` |
+| `memory.write` | memory | `{ path, project?, content, allowEmpty?, baseHash? }` | ok (atômico, backup em `.betastart/backups/`, `bytes`, `hash`, `reindexed`); recusa zerar arquivo não vazio e conflito de `baseHash` |
+| `memory.edit` | memory | `{ path, project?, oldString, newString, replaceAll?, allowEmpty?, baseHash? }` | substitui um trecho exato, com as mesmas garantias do write e contagem de `replacements` |
 | `memory.list` | memory | `{ project?, limit?, offset?, compact? }` | página de arquivos com caminho relativo ao projeto |
 | `memory.search` | memory | `{ query, project?, tags?, limit? }` | hits (todos os termos, em qualquer ordem) |
 | `memory.context` | memory | `{ query, project?, limit?, budget? }` | pacote ranqueado: notas + tasks abertas + vizinhança |
