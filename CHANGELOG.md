@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.4.0
+
+Escrita de memória à prova de falha: gravação atômica, backup, conflito por hash
+e edição cirúrgica com `memory.edit`.
+
+### Adicionado
+
+- **MCP `memory.edit`**: substitui um trecho exato (`oldString`/`newString`) sem
+  reenviar o arquivo inteiro. Falha quando o trecho não existe ou é ambíguo;
+  `replaceAll` cobre os demais casos. Ajusta CRLF/LF automaticamente.
+- **`baseHash`** em `memory.write` e `memory.edit`: a escrita falha com conflito
+  se o arquivo mudou desde a leitura. `memory.read` (`outline`/`range`) devolve
+  `bytes` e `hash` para encadear edições.
+- **Backup automático**: cada escrita guarda a versão anterior em
+  `.betastart/backups/<caminho>/<data>.bak` (5 versões por arquivo, fora do
+  índice de memória).
+
+### Alterado
+
+- `memory.write` grava em arquivo temporário com `sync_all` e rename: o arquivo
+  final nunca existe truncado.
+- Falha de reindexação deixa de ser erro: retorna `ok: true, reindexed: false`
+  com aviso, já que o arquivo foi salvo.
+- Escritas concorrentes no mesmo caminho são serializadas por lock.
+- Leitura de arquivo bloqueado (sync/antivírus) tenta novamente e explica a
+  causa em vez de devolver erro genérico.
+- Instruções do MCP recomendam `memory.edit` para mudanças pequenas e proíbem
+  gravar de volta leituras truncadas.
+
+### Corrigido
+
+- `memory.write` com conteúdo vazio não zera mais um arquivo não vazio; exige
+  `allowEmpty: true`.
+- Escrita interrompida não deixa mais o arquivo com 0 bytes.
+
 ## 0.3.0
 
 Redesign visual, temas de accent, regras de janela visuais e melhorias de UX no MCP.
